@@ -1,3 +1,6 @@
 *.db
 claude_desktop_config.json
 whatsapp.log
+# Local env and data
+.env
+store/

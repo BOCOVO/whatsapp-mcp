@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,16 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
+
+// storeDir holds the SQLite databases and downloaded media (Docker volume).
+var storeDir = envOr("STORE_DIR", "store")
+
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
 
 // Message represents a chat message for our client
 type Message struct {
@@ -49,12 +60,12 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	// Open SQLite database for messages (WAL so the MCP server can read concurrently)
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(storeDir, "messages.db")+"?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -204,6 +215,9 @@ type SendMessageRequest struct {
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+	if !client.IsLoggedIn() {
+		return false, "Not logged in to WhatsApp: open the MCP server's /pair page to link the account"
+	}
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -562,7 +576,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join(storeDir, "media", filepath.Base(strings.ReplaceAll(chatJID, ":", "_")))
 	localPath := ""
 
 	// Get media info from the database
@@ -590,8 +604,12 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a local path for the file (filename comes from the sender: keep only its base name)
+	safeName := filepath.Base(filepath.Clean("/" + filename))
+	if safeName == "/" || safeName == "." {
+		safeName = messageID
+	}
+	localPath = filepath.Join(chatDir, safeName)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -641,7 +659,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -675,10 +693,124 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// pairingState exposes the current QR code so the MCP server can show it on a web page
+// (the bridge runs headless in Docker: nobody reads the terminal QR code).
+type pairingState struct {
+	mu        sync.RWMutex
+	qrCode    string
+	expiresAt time.Time
+}
+
+func (p *pairingState) set(code string, timeout time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.qrCode = code
+	p.expiresAt = time.Now().Add(timeout)
+}
+
+func (p *pairingState) clear() {
+	p.set("", 0)
+}
+
+func (p *pairingState) get() (string, time.Time) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.qrCode == "" || time.Now().After(p.expiresAt) {
+		return "", time.Time{}
+	}
+	return p.qrCode, p.expiresAt
+}
+
+var pairing = &pairingState{}
+
+func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
+}
+
+// requireToken protects the API with BRIDGE_API_TOKEN (shared with the MCP server).
+func requireToken(token string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token != "" && r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+	token := os.Getenv("BRIDGE_API_TOKEN")
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	// Connection and pairing status
+	mux.HandleFunc("/api/status", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
+		status := map[string]interface{}{
+			"connected": client.IsConnected(),
+			"logged_in": client.IsLoggedIn(),
+			"paired":    client.Store.ID != nil,
+		}
+		if client.Store.ID != nil {
+			status["jid"] = client.Store.ID.ToNonAD().String()
+			status["push_name"] = client.Store.PushName
+		}
+		if code, expiresAt := pairing.get(); code != "" {
+			status["qr_code"] = code
+			status["qr_expires_at"] = expiresAt.UTC().Format(time.RFC3339)
+		}
+		writeJSON(w, http.StatusOK, status)
+	}))
+
+	// Pair with a phone number code instead of scanning the QR code
+	mux.HandleFunc("/api/pair-phone", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Phone string `json:"phone"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Phone == "" {
+			http.Error(w, "phone is required", http.StatusBadRequest)
+			return
+		}
+		if client.Store.ID != nil {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{"success": false, "message": "Already paired"})
+			return
+		}
+		code, err := client.PairPhone(r.Context(), req.Phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "code": code})
+	}))
+
+	// Unlink this device; the container restarts and shows a new QR code
+	mux.HandleFunc("/api/logout", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := client.Logout(r.Context()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "Logged out, restarting for a new pairing"})
+		go func() {
+			time.Sleep(time.Second)
+			os.Exit(0)
+		}()
+	}))
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -703,28 +835,24 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Println("Received request to send message to", req.Recipient)
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
 		fmt.Println("Message sent", success, message)
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
 
-		// Set appropriate status code
+		status := http.StatusOK
 		if !success {
-			w.WriteHeader(http.StatusInternalServerError)
+			status = http.StatusInternalServerError
 		}
-
-		// Send response
-		json.NewEncoder(w).Encode(SendMessageResponse{
+		writeJSON(w, status, SendMessageResponse{
 			Success: success,
 			Message: message,
 		})
-	})
+	}))
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -747,9 +875,6 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		// Download the media
 		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
 
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
-
 		// Handle download result
 		if !success || err != nil {
 			errMsg := "Unknown error"
@@ -757,8 +882,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 				errMsg = err.Error()
 			}
 
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(DownloadMediaResponse{
+			writeJSON(w, http.StatusInternalServerError, DownloadMediaResponse{
 				Success: false,
 				Message: fmt.Sprintf("Failed to download media: %s", errMsg),
 			})
@@ -766,71 +890,118 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Send successful response
-		json.NewEncoder(w).Encode(DownloadMediaResponse{
+		writeJSON(w, http.StatusOK, DownloadMediaResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
 			Path:     path,
 		})
-	})
+	}))
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	if token == "" {
+		fmt.Println("WARNING: BRIDGE_API_TOKEN is not set, the REST API is unauthenticated")
+	}
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.ListenAndServe(serverAddr, mux); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
+			os.Exit(1)
 		}
 	}()
 }
 
+// connectWhatsApp connects an existing session, or loops on QR pairing until a phone links.
+func connectWhatsApp(ctx context.Context, client *whatsmeow.Client, logger waLog.Logger) {
+	if client.Store.ID != nil {
+		if err := client.Connect(); err != nil {
+			logger.Errorf("Failed to connect: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	for client.Store.ID == nil {
+		qrChan, err := client.GetQRChannel(ctx)
+		if err != nil {
+			logger.Errorf("Failed to get QR channel: %v", err)
+			time.Sleep(10 * time.Second)
+			continue
+		}
+
+		if err := client.Connect(); err != nil {
+			logger.Errorf("Failed to connect: %v", err)
+			time.Sleep(10 * time.Second)
+			continue
+		}
+
+		for evt := range qrChan {
+			switch evt.Event {
+			case "code":
+				pairing.set(evt.Code, evt.Timeout)
+				fmt.Println("\nScan this QR code with your WhatsApp app (or open the MCP /pair page):")
+				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+			case "success":
+				pairing.clear()
+				fmt.Println("\nSuccessfully paired with WhatsApp!")
+			default:
+				pairing.clear()
+				logger.Warnf("Pairing event: %s", evt.Event)
+			}
+		}
+
+		if client.Store.ID == nil {
+			// QR codes expired without a scan: start a new pairing round.
+			client.Disconnect()
+			time.Sleep(5 * time.Second)
+		}
+	}
+}
+
 func main() {
+	ctx := context.Background()
+
 	// Set up logger
-	logger := waLog.Stdout("Client", "INFO", true)
+	logger := waLog.Stdout("Client", envOr("LOG_LEVEL", "INFO"), true)
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "INFO", true)
+	dbLog := waLog.Stdout("Database", "WARN", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
-		return
+		os.Exit(1)
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(ctx, "sqlite3", "file:"+filepath.Join(storeDir, "whatsapp.db")+"?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
-		return
+		os.Exit(1)
 	}
 
-	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	// Get device store - This contains session information (a new device if none exists)
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			// No device exists, create one
-			deviceStore = container.NewDevice()
-			logger.Infof("Created new device")
-		} else {
-			logger.Errorf("Failed to get device: %v", err)
-			return
-		}
+		logger.Errorf("Failed to get device: %v", err)
+		os.Exit(1)
 	}
 
 	// Create client instance
 	client := whatsmeow.NewClient(deviceStore, logger)
 	if client == nil {
 		logger.Errorf("Failed to create WhatsApp client")
-		return
+		os.Exit(1)
 	}
 
 	// Initialize message store
 	messageStore, err := NewMessageStore()
 	if err != nil {
 		logger.Errorf("Failed to initialize message store: %v", err)
-		return
+		os.Exit(1)
 	}
 	defer messageStore.Close()
 
@@ -849,64 +1020,21 @@ func main() {
 			logger.Infof("Connected to WhatsApp")
 
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
+			// The session was removed from the phone: restart to show a new QR code.
+			logger.Warnf("Device logged out (%s), restarting for a new pairing", v.Reason.String())
+			go func() {
+				time.Sleep(time.Second)
+				os.Exit(1)
+			}()
 		}
 	})
 
-	// Create channel to track connection success
-	connected := make(chan bool, 1)
+	// The REST server starts before pairing so the QR code can be fetched from it.
+	port := 8080
+	fmt.Sscanf(envOr("BRIDGE_PORT", "8080"), "%d", &port)
+	startRESTServer(client, messageStore, port)
 
-	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-
-		// Print QR code for pairing with phone
-		for evt := range qrChan {
-			if evt.Event == "code" {
-				fmt.Println("\nScan this QR code with your WhatsApp app:")
-				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-			} else if evt.Event == "success" {
-				connected <- true
-				break
-			}
-		}
-
-		// Wait for connection
-		select {
-		case <-connected:
-			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(3 * time.Minute):
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
-		}
-	} else {
-		// Already logged in, just connect
-		err = client.Connect()
-		if err != nil {
-			logger.Errorf("Failed to connect: %v", err)
-			return
-		}
-		connected <- true
-	}
-
-	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
-
-	if !client.IsConnected() {
-		logger.Errorf("Failed to establish stable connection")
-		return
-	}
-
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
-
-	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	go connectWhatsApp(ctx, client, logger)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -973,7 +1101,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1116,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {

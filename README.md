@@ -14,7 +14,36 @@ Here's an example of what you can do when it's connected to Claude.
 
 > *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
 
-## Installation
+## Remote deployment (Docker / Dokploy)
+
+This fork runs as a **remote MCP server** (Streamable HTTP) that claude.ai connectors, Claude Desktop or Claude Code can reach over HTTPS.
+
+- `docker-compose.yml` runs two services sharing the `whatsapp-store` volume (mounted at `/app/store` in both):
+  - `bridge`: the Go WhatsApp bridge (internal only, REST API protected by `BRIDGE_API_TOKEN`).
+  - `mcp`: the Python MCP server on port 8000 — put your domain on this service.
+- Required environment: `MCP_PUBLIC_URL` (e.g. `https://whatsapp-mcp.example.com`), `MCP_PASSWORD`, `BRIDGE_API_TOKEN`. Optional: `MCP_SECRET`, `TZ`, `MAX_FILE_MB` (default 64), `MAX_INLINE_MB` (default 10). See `.env.example`.
+
+### Endpoints
+
+| Path | Purpose |
+| --- | --- |
+| `/mcp` (also `/`) | MCP endpoint, OAuth 2.1 bearer protected |
+| `/pair` | Password protected page: scan the WhatsApp QR code, link with a phone number code, or unlink |
+| `/login` | Password page shown during the OAuth flow of an MCP client |
+| `/health` | Health check |
+
+### First start
+
+1. Deploy, then open `https://<domain>/pair`, enter `MCP_PASSWORD` and scan the QR code from WhatsApp → Settings → Linked devices (or use the phone-number code).
+2. Add the connector in your MCP client with the URL `https://<domain>/mcp`. The client registers itself (dynamic client registration) and opens the login page, where you enter `MCP_PASSWORD`.
+
+### Remote file handling
+
+- `send_file` and `send_audio_message` take `file_url` (public http/https URL; private and internal addresses are refused) or `file_base64` + `filename`, instead of a server path.
+- `download_media` returns the content: images inline, other files as an embedded resource (up to `MAX_INLINE_MB`).
+- `whatsapp_status` reports whether the account is linked and gives the `/pair` URL.
+
+## Installation (local, stdio)
 
 ### Prerequisites
 
@@ -54,6 +83,7 @@ Here's an example of what you can do when it's connected to Claude.
    {
      "mcpServers": {
        "whatsapp": {
+         "env": { "MCP_TRANSPORT": "stdio" },
          "command": "{{PATH_TO_UV}}", // Run `which uv` and place the output here
          "args": [
            "--directory",

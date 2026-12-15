@@ -1,0 +1,41 @@
+# Dokploy (Docker Compose): add a domain on service "mcp", port 8000.
+# Required env: MCP_PASSWORD, BRIDGE_API_TOKEN, MCP_PUBLIC_URL.
+services:
+  bridge:
+    build:
+      context: ./whatsapp-bridge
+    restart: unless-stopped
+    environment:
+      STORE_DIR: /app/store
+      BRIDGE_PORT: "8080"
+      BRIDGE_API_TOKEN: ${BRIDGE_API_TOKEN:?BRIDGE_API_TOKEN is required}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - whatsapp-store:/app/store
+
+  mcp:
+    build:
+      context: ./whatsapp-mcp-server
+    restart: unless-stopped
+    depends_on:
+      bridge:
+        condition: service_healthy
+    environment:
+      PORT: "8000"
+      PUBLIC_URL: ${MCP_PUBLIC_URL:?MCP_PUBLIC_URL is required}
+      MCP_PASSWORD: ${MCP_PASSWORD:?MCP_PASSWORD is required}
+      MCP_SECRET: ${MCP_SECRET:-}
+      BRIDGE_URL: http://bridge:8080
+      BRIDGE_API_TOKEN: ${BRIDGE_API_TOKEN:?BRIDGE_API_TOKEN is required}
+      STORE_DIR: /app/store
+      MAX_FILE_MB: ${MAX_FILE_MB:-64}
+      MAX_INLINE_MB: ${MAX_INLINE_MB:-10}
+      TZ: ${TZ:-UTC}
+    # Same volume, same path: file paths exchanged with the bridge stay valid.
+    volumes:
+      - whatsapp-store:/app/store
+    expose:
+      - "8000"
+
+volumes:
+  whatsapp-store:

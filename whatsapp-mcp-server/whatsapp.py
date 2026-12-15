@@ -7,8 +7,35 @@ import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+# STORE_DIR is the bridge's store directory (shared Docker volume in production).
+STORE_DIR = os.environ.get(
+    "STORE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store'),
+)
+MESSAGES_DB_PATH = os.path.join(STORE_DIR, 'messages.db')
+WHATSAPP_API_BASE_URL = os.environ.get("BRIDGE_URL", "http://localhost:8080").rstrip("/") + "/api"
+BRIDGE_API_TOKEN = os.environ.get("BRIDGE_API_TOKEN", "")
+BRIDGE_TIMEOUT = 120
+
+
+def _bridge_headers() -> dict:
+    return {"Authorization": f"Bearer {BRIDGE_API_TOKEN}"} if BRIDGE_API_TOKEN else {}
+
+
+def bridge_request(method: str, path: str, payload: Optional[dict] = None, timeout: float = 15) -> Tuple[int, dict]:
+    """Call the Go bridge REST API and return (HTTP status, JSON body)."""
+    response = requests.request(
+        method,
+        f"{WHATSAPP_API_BASE_URL}{path}",
+        json=payload,
+        headers=_bridge_headers(),
+        timeout=timeout,
+    )
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"success": False, "message": response.text.strip()}
+    return response.status_code, body
 
 @dataclass
 class Message:
@@ -49,7 +76,7 @@ class MessageContext:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         # First try matching by exact JID
@@ -135,7 +162,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         # Build base query
@@ -230,7 +257,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         # Get the target message first
@@ -325,7 +352,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         # Build base query
@@ -393,7 +420,7 @@ def list_chats(
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -441,7 +468,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         page: Page number for pagination (default 0)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -486,7 +513,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -535,7 +562,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         query = """
@@ -583,7 +610,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = sqlite3.connect(MESSAGES_DB_PATH, timeout=10)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -634,14 +661,17 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=BRIDGE_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
         else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+            try:
+                return False, response.json().get("message") or response.text
+            except ValueError:
+                return False, f"Error: HTTP {response.status_code} - {response.text}"
             
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
@@ -650,7 +680,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
+def send_file(recipient: str, media_path: str, caption: str = "") -> Tuple[bool, str]:
     try:
         # Validate input
         if not recipient:
@@ -665,17 +695,21 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
+            "message": caption,
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=BRIDGE_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
         else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+            try:
+                return False, response.json().get("message") or response.text
+            except ValueError:
+                return False, f"Error: HTTP {response.status_code} - {response.text}"
             
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
@@ -698,7 +732,8 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
 
         if not media_path.endswith(".ogg"):
             try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
+                # Converted next to the source, in the store volume shared with the bridge
+                media_path = audio.convert_to_opus_ogg(media_path)
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
@@ -708,14 +743,17 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=BRIDGE_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
         else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+            try:
+                return False, response.json().get("message") or response.text
+            except ValueError:
+                return False, f"Error: HTTP {response.status_code} - {response.text}"
             
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
@@ -741,7 +779,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=BRIDGE_TIMEOUT)
         
         if response.status_code == 200:
             result = response.json()
